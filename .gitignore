@@ -1,0 +1,7 @@
+target/
+build/
+.contratos/
+.registro/
+.herramientas/
+consumer/
+*.log
