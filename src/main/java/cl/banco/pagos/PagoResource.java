@@ -11,6 +11,8 @@ import jakarta.ws.rs.QueryParam;
 import jakarta.ws.rs.core.MediaType;
 import jakarta.ws.rs.core.Response;
 import java.math.BigDecimal;
+import java.util.LinkedHashMap;
+import java.util.Map;
 import java.util.Set;
 
 /**
@@ -67,9 +69,15 @@ public class PagoResource {
         return Response.status(Response.Status.CREATED).entity(salida(creado)).build();
     }
 
-    /** Lo que sale por la API. Aquí es el mismo registro; en la rama del defecto se transforma. */
+    /** Lo que sale por la API. Cambio "menor": el monto se envía con formato de texto para no perder decimales. */
     private Object salida(Pago pago) {
-        return pago;
+        Map<String, Object> json = new LinkedHashMap<>();
+        json.put("id", pago.id());
+        json.put("monto", pago.monto().toPlainString());
+        json.put("moneda", pago.moneda());
+        json.put("estado", pago.estado());
+        json.put("creadoEn", pago.creadoEn());
+        return json;
     }
 
     private static Response error(Response.Status estado, String codigo, String mensaje) {
