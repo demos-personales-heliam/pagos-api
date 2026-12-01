@@ -61,7 +61,8 @@ public class PagoResource {
             return error(Response.Status.BAD_REQUEST, "CUENTA_INVALIDA", "Las cuentas de origen y destino deben tener 10 dígitos");
         }
         if (solicitud.monto().compareTo(SALDO_DISPONIBLE) > 0) {
-            return error(Response.Status.fromStatusCode(422), "FONDOS_INSUFICIENTES", "La cuenta de origen no tiene saldo suficiente");
+            // 422 no está en Response.Status: se usa el código numérico
+            return Response.status(422).entity(new ErrorRespuesta("FONDOS_INSUFICIENTES", "La cuenta de origen no tiene saldo suficiente")).build();
         }
         Pago creado = repositorio.crear(solicitud);
         return Response.status(Response.Status.CREATED).entity(salida(creado)).build();
