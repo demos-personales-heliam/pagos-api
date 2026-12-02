@@ -1,0 +1,248 @@
+# ===========================================================================
+# ENTREGA · QA Y PRODUCCIÓN · pagos-api (provider)
+#
+# La segunda mitad del pipeline. calidad.yml responde "¿este build cumple?". Este responde "¿puede llegar a
+# QA y a Producción sin romper a nadie?".
+#
+#   calidad.yml ──verde en main──>  ARTEFACTO  ──>  QA  ──>  INTEGRACIÓN  ──>  PRODUCCIÓN
+#                                   una vez         can-i-    con cada        aprobación +
+#                                                   deploy    consumer en QA  can-i-deploy
+#
+# can-i-deploy (desplegar.js) consulta el registro de versiones: ¿cada consumer que está en el ambiente probó
+# contra una versión compatible con la que implementa este build?
+#
+# El job de Producción declara `environment: produccion`, con revisores obligatorios: el pipeline se detiene ahí
+# hasta que alguien apruebe. Es Continuous Delivery; sin el revisor sería Continuous Deployment.
+#
+# En la demo, desplegar es dejar registrado qué build y qué contrato quedan en el ambiente. La prueba de
+# integración levanta en el runner los componentes reales en la versión que el registro dice que está en QA.
+# ===========================================================================
+name: Entrega · QA y Producción
+
+on:
+  # Arranca cuando termina el pipeline de calidad. El job 0 deja pasar solo los de main que terminaron en verde.
+  workflow_run:
+    workflows: ["Pipeline de calidad"]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+env:
+  CT_COMPONENTE: pagos-api
+  # El commit que pasó por calidad (en workflow_run, github.sha es lo último de main, que puede ser otro)
+  CT_COMMIT: ${{ github.event.workflow_run.head_sha || github.sha }}
+
+jobs:
+  # =========================================================================
+  # GUARDA · no se entrega lo que no pasó la puerta de calidad
+  # =========================================================================
+  guarda:
+    name: "0 · ¿el build pasó la puerta de calidad?"
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.event == 'push' &&
+       github.event.workflow_run.head_branch == 'main')
+    outputs:
+      sha: ${{ steps.datos.outputs.sha }}
+      build: ${{ steps.datos.outputs.build }}
+    steps:
+      - id: datos
+        run: |
+          echo "sha=$CT_COMMIT" >> "$GITHUB_OUTPUT"
+          echo "build=${CT_COMMIT:0:7}" >> "$GITHUB_OUTPUT"
+          echo "Build candidato: ${CT_COMMIT:0:7}"
+          echo "## Build candidato: \`${CT_COMMIT:0:7}\`" >> "$GITHUB_STEP_SUMMARY"
+
+  # =========================================================================
+  # ARTEFACTO · se construye una vez; QA, la integración y Producción usan el mismo
+  # =========================================================================
+  artefacto:
+    name: "1 · construir el artefacto (una vez)"
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    needs: guarda
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.guarda.outputs.sha }}
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+          cache: maven
+      - run: mvn -B -ntp package -DskipTests
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pagos-api-${{ needs.guarda.outputs.build }}
+          path: target/quarkus-app
+          retention-days: 7
+
+  # =========================================================================
+  # QA · automático, si can-i-deploy lo permite
+  # =========================================================================
+  qa:
+    name: "2 · desplegar a QA (can-i-deploy)"
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    needs: [guarda, artefacto]
+    environment: qa
+    concurrency: despliegue-qa
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/contratos-api
+          ref: main
+          path: .contratos
+      - uses: ./.contratos/.ci/accion
+        with:
+          registro-token: ${{ secrets.REGISTRO_TOKEN }}
+      - name: can-i-deploy y despliegue en QA
+        env:
+          BUILD: ${{ needs.guarda.outputs.build }}
+        run: node .contratos/.ci/scripts/desplegar.js --componente "$CT_COMPONENTE" --ambiente qa --build "$BUILD"
+
+  consumers:
+    name: "2.1 · ¿qué consumers están en QA?"
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    needs: qa
+    outputs:
+      matriz: ${{ steps.consumers.outputs.matriz }}
+      hay: ${{ steps.consumers.outputs.hay }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/contratos-api
+          ref: main
+          path: .contratos
+      - uses: ./.contratos/.ci/accion
+        with:
+          registro-token: ${{ secrets.REGISTRO_TOKEN }}
+      - name: Consumers de pagos-api en QA (registro de versiones)
+        id: consumers
+        run: node .contratos/.ci/scripts/ambiente.js consumers --api pagos-api --ambiente qa
+
+  # =========================================================================
+  # INTEGRACIÓN · componentes reales, uno por consumer, en paralelo
+  # Esto NO es contract testing: el contrato ya se verificó en calidad.yml. Aquí se prueba que las piezas
+  # reales funcionan juntas.
+  # =========================================================================
+  integracion:
+    name: "2.2 · integración con ${{ matrix.consumer.componente }}"
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    needs: [guarda, consumers]
+    if: needs.consumers.outputs.hay == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        consumer: ${{ fromJSON(needs.consumers.outputs.matriz) }}
+    steps:
+      - name: El artefacto que se acaba de desplegar en QA
+        uses: actions/download-artifact@v4
+        with:
+          name: pagos-api-${{ needs.guarda.outputs.build }}
+          path: quarkus-app
+      - name: Consumer tal como está en QA (${{ matrix.consumer.componente }} build ${{ matrix.consumer.build }})
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ matrix.consumer.repo }}
+          ref: ${{ matrix.consumer.commit }}
+          path: consumer
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/contratos-api
+          ref: main
+          path: .contratos
+      - uses: ./.contratos/.ci/accion
+        with:
+          registro-token: ${{ secrets.REGISTRO_TOKEN }}
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+      - name: Levanta pagos-api (componente real)
+        run: |
+          nohup java -jar quarkus-app/quarkus-run.jar > pagos-api.log 2>&1 &
+          for i in $(seq 1 60); do curl -s -o /dev/null http://localhost:8080/pagos/pag-001 && exit 0; sleep 1; done
+          echo "::error::pagos-api no respondió"; tail -40 pagos-api.log; exit 1
+      - name: Prueba de integración del consumer contra el nuevo pagos-api
+        id: integracion
+        working-directory: consumer
+        env:
+          PAGOS_API_URL: http://localhost:8080
+        run: bash ci/integracion.sh
+      - name: Registra la prueba de integración
+        if: always() && steps.integracion.outcome != 'skipped'
+        env:
+          BUILD: ${{ needs.guarda.outputs.build }}
+          CONTRA: ${{ matrix.consumer.componente }} ${{ matrix.consumer.build }}
+          RESULTADO: ${{ steps.integracion.outcome }}
+        run: |
+          node .contratos/.ci/scripts/registrar-integracion.js --componente "$CT_COMPONENTE" --build "$BUILD" \
+            --contra "$CONTRA" --resultado "$RESULTADO" --ambiente qa
+      - name: Reportes de integración
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: integracion-${{ matrix.consumer.componente }}
+          path: consumer/build
+          if-no-files-found: ignore
+
+  # =========================================================================
+  # PRODUCCIÓN · requiere aprobación, y can-i-deploy exige el mismo build de QA con la integración aprobada
+  # =========================================================================
+  produccion:
+    name: "3 · desplegar a PRODUCCIÓN (requiere aprobación)"
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    needs: [guarda, qa, consumers, integracion]
+    # Corre aunque no haya consumers en QA (la integración queda omitida)
+    if: >-
+      always() && needs.qa.result == 'success' && needs.consumers.result == 'success' &&
+      (needs.integracion.result == 'success' || needs.integracion.result == 'skipped')
+    environment: produccion
+    concurrency: despliegue-produccion
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/contratos-api
+          ref: main
+          path: .contratos
+      - uses: ./.contratos/.ci/accion
+        with:
+          registro-token: ${{ secrets.REGISTRO_TOKEN }}
+      - name: can-i-deploy y despliegue en Producción
+        env:
+          BUILD: ${{ needs.guarda.outputs.build }}
+        run: node .contratos/.ci/scripts/desplegar.js --componente "$CT_COMPONENTE" --ambiente produccion --build "$BUILD"
+
+  # =========================================================================
+  # RESUMEN
+  # =========================================================================
+  resumen:
+    name: "Resumen de la entrega"
+    runs-on: ubuntu-latest
+    if: always() && needs.guarda.result == 'success'
+    needs: [guarda, artefacto, qa, consumers, integracion, produccion]
+    steps:
+      - run: |
+          {
+            echo "## Entrega de pagos-api \`${{ needs.guarda.outputs.build }}\`"
+            echo ""
+            echo "| Paso | Resultado |"
+            echo "|---|---|"
+            echo "| Artefacto | ${{ needs.artefacto.result }} |"
+            echo "| QA (can-i-deploy) | ${{ needs.qa.result }} |"
+            echo "| Integración con los consumers en QA | ${{ needs.integracion.result }} |"
+            echo "| Producción | ${{ needs.produccion.result }} |"
+            echo ""
+            echo "El registro de versiones queda en la rama \`registro\` de contratos-api (REGISTRO.md)."
+          } >> "$GITHUB_STEP_SUMMARY"

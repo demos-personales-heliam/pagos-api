@@ -1,0 +1,359 @@
+# ===========================================================================
+# PIPELINE DE CALIDAD · pagos-api (provider, Quarkus)
+#
+# Cada job es un gate. El orden lo dan los `needs:`, no el orden del archivo.
+#
+#   ETAPA 1 · COMMIT                 build · unitarias · versión del contrato
+#   (en paralelo)                    no levantan nada
+#            |
+#            v
+#   ETAPA 2 · COMPONENTE             pruebas de componente · verificación del provider · cumplimiento (Microcks)
+#   (API levantada, sin vecinos)     las tres levantan el mismo build; ningún otro componente
+#            |
+#            v
+#   PUERTA DE CALIDAD                decide con lo que midieron los gates y registra el resultado
+#
+# Si la puerta queda en verde en main, arranca entrega.yml: can-i-deploy → QA → integración → Producción.
+#
+# La verificación del provider ES contract testing: Karate valida cada respuesta contra los esquemas generados
+# del OpenAPI de la versión que declara el build. La prueba de componente valida reglas de negocio. Corren
+# separadas para que se vea cuál de las dos detecta qué.
+# ===========================================================================
+name: Pipeline de calidad
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CT_COMPONENTE: pagos-api
+
+jobs:
+  # =========================================================================
+  # ETAPA 1 · COMMIT. Los tres corren a la vez.
+  # =========================================================================
+
+  build:
+    name: "1 · build (Maven · Quarkus)"
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+          cache: maven
+      - name: Empaqueta, sin pruebas (las unitarias son otro gate)
+        run: mvn -B -ntp package -DskipTests
+      # La etapa 2 levanta este mismo build: se compila una vez
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pagos-api-build
+          path: target/quarkus-app
+          retention-days: 3
+
+  unitarias:
+    name: "1 · pruebas unitarias"
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+          cache: maven
+      - name: JUnit · QuarkusTest
+        run: mvn -B -ntp test
+      - name: Reporte de las unitarias
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: reporte-unitarias
+          path: target/surefire-reports
+          if-no-files-found: ignore
+
+  version:
+    name: "1 · versión del contrato (aprobada)"
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Contratos aprobados y herramientas del pipeline (contratos-api, main)
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/contratos-api
+          ref: main
+          path: .contratos
+      - uses: ./.contratos/.ci/accion
+        with:
+          registro-token: ${{ secrets.REGISTRO_TOKEN }}
+      # application.properties declara contrato.version: tiene que existir aprobada en contratos-api
+      - name: Versión que declara el build
+        run: node .contratos/.ci/scripts/version-declarada.js
+
+  # =========================================================================
+  # ETAPA 2 · COMPONENTE. La API levantada sola; los tres jobs corren a la vez.
+  # =========================================================================
+
+  componente:
+    name: "2 · pruebas de componente (Karate)"
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    needs: [build, unitarias, version]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/contratos-api
+          ref: main
+          path: .contratos
+      - uses: ./.contratos/.ci/accion
+        with:
+          registro-token: ${{ secrets.REGISTRO_TOKEN }}
+          karate: "true"
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+      - uses: actions/download-artifact@v4
+        with:
+          name: pagos-api-build
+          path: target/quarkus-app
+      - name: Levanta la API (el build de la etapa 1)
+        run: |
+          mkdir -p build
+          nohup java -jar target/quarkus-app/quarkus-run.jar > build/api.log 2>&1 &
+          for i in $(seq 1 60); do curl -s -o /dev/null http://localhost:8080/pagos/pag-001 && exit 0; sleep 1; done
+          echo "::error::La API no respondió en 60 s"; tail -40 build/api.log; exit 1
+      - name: Versión del contrato que declara el build
+        id: version
+        run: node .contratos/.ci/scripts/version-declarada.js
+      # karate-config.js carga los esquemas aunque estos escenarios no los usen
+      - name: Karate · escenarios @componente (reglas de negocio)
+        id: karate
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          CONTRATO: ${{ steps.version.outputs.contrato }}
+        run: |
+          node .contratos/.ci/scripts/generar-esquemas.js "$CONTRATO" build/esquemas.json
+          rm -rf build/componente
+          java -DbaseUrl=http://localhost:8080 -DversionContrato="$VERSION" -Desquemas=build/esquemas.json \
+            -jar .herramientas/karate.jar -g karate -t @componente -o build/componente -f cucumber:json karate
+      - name: Resultado de Karate
+        if: always() && steps.version.outcome == 'success'
+        run: node .contratos/.ci/scripts/reporte-karate.js --dir build/componente --titulo "Pruebas de componente" || true
+      - name: Reportes
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: reporte-componente
+          path: build
+          if-no-files-found: ignore
+
+  verificacion:
+    name: "2 · verificación del provider (contrato)"
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    needs: [build, unitarias, version]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/contratos-api
+          ref: main
+          path: .contratos
+      - uses: ./.contratos/.ci/accion
+        with:
+          registro-token: ${{ secrets.REGISTRO_TOKEN }}
+          karate: "true"
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+      - uses: actions/download-artifact@v4
+        with:
+          name: pagos-api-build
+          path: target/quarkus-app
+      - name: Levanta la API (el build de la etapa 1)
+        run: |
+          mkdir -p build
+          nohup java -jar target/quarkus-app/quarkus-run.jar > build/api.log 2>&1 &
+          for i in $(seq 1 60); do curl -s -o /dev/null http://localhost:8080/pagos/pag-001 && exit 0; sleep 1; done
+          echo "::error::La API no respondió en 60 s"; tail -40 build/api.log; exit 1
+
+      - name: Versión del contrato que declara el build
+        id: version
+        run: node .contratos/.ci/scripts/version-declarada.js
+
+      - name: Header de versión (X-Contract-Version)
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: node .contratos/.ci/scripts/header-version.js --url http://localhost:8080/pagos/pag-001 --version "$VERSION"
+
+      - name: Esquemas desde el OpenAPI de esa versión (nadie los escribe a mano)
+        id: esquemas
+        env:
+          CONTRATO: ${{ steps.version.outputs.contrato }}
+        run: node .contratos/.ci/scripts/generar-esquemas.js "$CONTRATO" build/esquemas.json
+
+      - name: Karate · escenarios @operacion/@respuesta contra esos esquemas
+        id: karate
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          rm -rf build/verificacion
+          java -DbaseUrl=http://localhost:8080 -DversionContrato="$VERSION" -Desquemas=build/esquemas.json \
+            -jar .herramientas/karate.jar -g karate -t ~@componente -o build/verificacion -f cucumber:json karate
+
+      - name: Resultado de Karate
+        if: always() && steps.esquemas.outcome == 'success'
+        run: node .contratos/.ci/scripts/reporte-karate.js --dir build/verificacion --titulo "Verificación del provider" || true
+
+      - name: Cobertura del contrato (cada operación × respuesta)
+        if: always() && steps.esquemas.outcome == 'success'
+        env:
+          CONTRATO: ${{ steps.version.outputs.contrato }}
+        run: node .contratos/.ci/scripts/cobertura.js --contrato "$CONTRATO" --dir build/verificacion --salida build/cobertura.json
+
+      - name: Reportes
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: reporte-verificacion
+          path: build
+          if-no-files-found: ignore
+
+  cumplimiento:
+    name: "2 · cumplimiento Microcks (informativo)"
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    needs: [build, unitarias, version]
+    # GATE INFORMATIVO: una segunda opinión sobre el contrato. Avisa, no bloquea: la que decide es la verificación.
+    continue-on-error: true
+    steps:
+      # Microcks baja su imagen mientras se prepara lo demás. En el banco sería el Microcks compartido.
+      - name: Microcks
+        run: |
+          docker run -d --name microcks -p 8585:8080 --add-host=host.docker.internal:host-gateway \
+            quay.io/microcks/microcks-uber:1.13.0
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/contratos-api
+          ref: main
+          path: .contratos
+      - uses: ./.contratos/.ci/accion
+        with:
+          registro-token: ${{ secrets.REGISTRO_TOKEN }}
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+      - uses: actions/download-artifact@v4
+        with:
+          name: pagos-api-build
+          path: target/quarkus-app
+      - name: Levanta la API (el build de la etapa 1)
+        run: |
+          mkdir -p build
+          nohup java -jar target/quarkus-app/quarkus-run.jar > build/api.log 2>&1 &
+          for i in $(seq 1 60); do curl -s -o /dev/null http://localhost:8080/pagos/pag-001 && exit 0; sleep 1; done
+          echo "::error::La API no respondió en 60 s"; tail -40 build/api.log; exit 1
+      - name: Versión del contrato que declara el build
+        id: version
+        run: node .contratos/.ci/scripts/version-declarada.js
+      - name: Microcks llama a la API con los ejemplos del contrato
+        env:
+          CONTRATO: ${{ steps.version.outputs.contrato }}
+        run: node .contratos/.ci/scripts/cumplimiento.js --contrato "$CONTRATO" --salida build/cumplimiento.json
+      - name: Reportes
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: reporte-cumplimiento
+          path: build
+          if-no-files-found: ignore
+      - name: Log de Microcks
+        if: failure()
+        run: docker logs microcks 2>&1 | tail -60
+
+  # =========================================================================
+  # PUERTA · no mide nada: decide y deja el resultado en el registro de versiones.
+  # Separar la medición de la decisión permite cambiar la política sin tocar ningún gate.
+  # =========================================================================
+
+  puerta:
+    name: "Puerta de calidad"
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    if: always()
+    needs: [build, unitarias, version, componente, verificacion, cumplimiento]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/contratos-api
+          ref: main
+          path: .contratos
+      - uses: ./.contratos/.ci/accion
+        with:
+          registro-token: ${{ secrets.REGISTRO_TOKEN }}
+      - name: Evidencia de los gates (cobertura y cumplimiento)
+        uses: actions/download-artifact@v4
+        with:
+          pattern: reporte-*
+          merge-multiple: true
+          path: build
+        continue-on-error: true
+
+      - name: Resumen
+        run: |
+          {
+            echo "## Puerta de calidad"
+            echo ""
+            echo "| Gate | Etapa | Resultado | Bloquea |"
+            echo "|---|---|---|---|"
+            echo "| build | 1 commit | ${{ needs.build.result }} | sí |"
+            echo "| pruebas unitarias | 1 commit | ${{ needs.unitarias.result }} | sí |"
+            echo "| versión del contrato | 1 commit | ${{ needs.version.result }} | sí |"
+            echo "| pruebas de componente | 2 componente | ${{ needs.componente.result }} | sí |"
+            echo "| verificación del provider | 2 componente | ${{ needs.verificacion.result }} | sí |"
+            echo "| cumplimiento Microcks | 2 componente | ${{ needs.cumplimiento.result }} | no |"
+            echo ""
+            echo "La integración con los consumers no corre aquí: corre en \`entrega.yml\`, después de desplegar en QA."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Registra el resultado (registro de versiones)
+        id: registro
+        if: needs.version.result == 'success'
+        env:
+          PASOS: >-
+            Pruebas unitarias=${{ needs.unitarias.result }},Pruebas de componente=${{ needs.componente.result }},Verificación del provider=${{ needs.verificacion.result }}
+        run: |
+          API=$(grep -E '^\s*contrato\.nombre' src/main/resources/application.properties | cut -d= -f2 | tr -d ' ')
+          VERSION=$(grep -E '^\s*contrato\.version' src/main/resources/application.properties | cut -d= -f2 | tr -d ' ')
+          node .contratos/.ci/scripts/registrar-verificacion.js --rol provider --componente "$CT_COMPONENTE" \
+            --api "$API" --version "$VERSION" --pasos "$PASOS" --cobertura build/cobertura.json --cumplimiento build/cumplimiento.json
+
+      - name: Decidir
+        # La política en una línea: los gates bloqueantes tienen que estar en success. El cumplimiento queda
+        # fuera a propósito: informa, no bloquea.
+        run: |
+          if [ "${{ needs.build.result }}" = "success" ] \
+          && [ "${{ needs.unitarias.result }}" = "success" ] \
+          && [ "${{ needs.version.result }}" = "success" ] \
+          && [ "${{ needs.componente.result }}" = "success" ] \
+          && [ "${{ needs.verificacion.result }}" = "success" ]; then
+            echo "Puerta abierta: el build es candidato a desplegarse."
+          else
+            echo "Puerta cerrada: al menos un gate bloqueante no pasó."
+            exit 1
+          fi
