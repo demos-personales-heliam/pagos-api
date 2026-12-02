@@ -4,9 +4,9 @@
 # La segunda mitad del pipeline. calidad.yml responde "¿este build cumple?". Este responde "¿puede llegar a
 # QA y a Producción sin romper a nadie?".
 #
-#   calidad.yml ──verde en main──>  ARTEFACTO  ──>  QA  ──>  INTEGRACIÓN  ──>  PRODUCCIÓN
-#                                   una vez         can-i-    con cada        aprobación +
-#                                                   deploy    consumer en QA  can-i-deploy
+#   calidad.yml ──verde en main──>  ARTEFACTO  ──>  QA  ──>  INTEGRACIÓN  ──>  E2E  ──>  PRODUCCIÓN
+#                                   una vez         can-i-    con cada        sistema     aprobación +
+#                                                   deploy    consumer en QA  completo    can-i-deploy
 #
 # can-i-deploy (desplegar.js) consulta el registro de versiones: ¿cada consumer que está en el ambiente probó
 # contra una versión compatible con la que implementa este build?
@@ -197,17 +197,101 @@ jobs:
           if-no-files-found: ignore
 
   # =========================================================================
+  # E2E · el recorrido de negocio completo con los tres componentes reales juntos:
+  #   portal-pagos → pagos-api → conciliacion-api
+  # La suite vive en portal-pagos (tests/e2e) y se usa la del portal que está en QA. Pocas pruebas, lentas y
+  # caras: las casuísticas ya se probaron en calidad, en la integración y en el contrato.
+  # =========================================================================
+  e2e:
+    name: "2.3 · E2E (sistema completo: portal → pagos → conciliación)"
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    needs: [guarda, integracion]
+    if: needs.integracion.result == 'success'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/contratos-api
+          ref: main
+          path: .contratos
+      - uses: ./.contratos/.ci/accion
+        with:
+          registro-token: ${{ secrets.REGISTRO_TOKEN }}
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+      - name: El artefacto de pagos-api que se acaba de desplegar en QA
+        uses: actions/download-artifact@v4
+        with:
+          name: pagos-api-${{ needs.guarda.outputs.build }}
+          path: sistema/pagos-api/target/quarkus-app
+      - name: Qué conciliacion-api está en QA (registro de versiones)
+        id: conciliacion
+        run: node .contratos/.ci/scripts/ambiente.js componente --nombre conciliacion-api --ambiente qa
+      - name: conciliacion-api tal como está en QA
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ steps.conciliacion.outputs.repo }}
+          ref: ${{ steps.conciliacion.outputs.commit }}
+          path: sistema/conciliacion-api
+      - name: Compila conciliacion-api
+        run: (cd sistema/conciliacion-api && mvn -B -ntp -q package -DskipTests)
+      - name: Qué portal-pagos está en QA (registro de versiones)
+        id: portal
+        run: node .contratos/.ci/scripts/ambiente.js componente --nombre portal-pagos --ambiente qa
+      - name: portal-pagos tal como está en QA
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ steps.portal.outputs.repo }}
+          ref: ${{ steps.portal.outputs.commit }}
+          path: sistema/portal-pagos
+      - name: Levanta pagos-api (8080) y conciliacion-api (8081)
+        run: |
+          mkdir -p build
+          nohup java -jar sistema/pagos-api/target/quarkus-app/quarkus-run.jar > build/pagos-api.log 2>&1 &
+          for i in $(seq 1 60); do curl -s -o /dev/null http://localhost:8080/pagos/pag-001 && break; sleep 1; done
+          PAGOS_API_URL=http://localhost:8080 nohup java -jar sistema/conciliacion-api/target/quarkus-app/quarkus-run.jar > build/conciliacion-api.log 2>&1 &
+          for i in $(seq 1 60); do
+            curl -s -o /dev/null "http://localhost:8081/conciliaciones?estado=APROBADO" && { echo "Sistema arriba"; exit 0; }
+            sleep 1
+          done
+          echo "::error::El sistema no quedó arriba"; tail -30 build/pagos-api.log; tail -30 build/conciliacion-api.log; exit 1
+      - name: Prueba E2E (Playwright, tres componentes reales)
+        id: e2e
+        working-directory: sistema/portal-pagos
+        env:
+          PAGOS_API_URL: http://localhost:8080
+          CONCILIACION_URL: http://localhost:8081
+        run: |
+          [ -f ci/e2e.sh ] || { echo "::error::El portal-pagos que está en QA no tiene la suite E2E (ci/e2e.sh)"; exit 1; }
+          bash ci/e2e.sh
+      - name: Resultado de Playwright
+        if: always() && steps.e2e.outcome != 'skipped'
+        run: node .contratos/.ci/scripts/reporte-playwright.js --archivo sistema/portal-pagos/build/e2e/resultados.json --titulo "Prueba E2E" || true
+      - name: Reportes E2E (incluye el reporte HTML de Playwright)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: reporte-e2e
+          path: |
+            sistema/portal-pagos/build/e2e
+            build/*.log
+          if-no-files-found: ignore
+
+  # =========================================================================
   # PRODUCCIÓN · requiere aprobación, y can-i-deploy exige el mismo build de QA con la integración aprobada
   # =========================================================================
   produccion:
     name: "3 · desplegar a PRODUCCIÓN (requiere aprobación)"
     runs-on: ubuntu-latest
     timeout-minutes: 5
-    needs: [guarda, qa, consumers, integracion]
-    # Corre aunque no haya consumers en QA (la integración queda omitida)
+    needs: [guarda, qa, consumers, integracion, e2e]
+    # Con consumers en QA exige integración y E2E; sin consumers, las dos quedan omitidas y puede seguir
     if: >-
       always() && needs.qa.result == 'success' && needs.consumers.result == 'success' &&
-      (needs.integracion.result == 'success' || needs.integracion.result == 'skipped')
+      ((needs.integracion.result == 'success' && needs.e2e.result == 'success') ||
+       (needs.integracion.result == 'skipped' && needs.e2e.result == 'skipped'))
     environment: produccion
     concurrency: despliegue-produccion
     steps:
@@ -231,7 +315,7 @@ jobs:
     name: "Resumen de la entrega"
     runs-on: ubuntu-latest
     if: always() && needs.guarda.result == 'success'
-    needs: [guarda, artefacto, qa, consumers, integracion, produccion]
+    needs: [guarda, artefacto, qa, consumers, integracion, e2e, produccion]
     steps:
       - run: |
           {
@@ -242,6 +326,7 @@ jobs:
             echo "| Artefacto | ${{ needs.artefacto.result }} |"
             echo "| QA (can-i-deploy) | ${{ needs.qa.result }} |"
             echo "| Integración con los consumers en QA | ${{ needs.integracion.result }} |"
+            echo "| E2E (sistema completo) | ${{ needs.e2e.result }} |"
             echo "| Producción | ${{ needs.produccion.result }} |"
             echo ""
             echo "El registro de versiones queda en la rama \`registro\` de contratos-api (REGISTRO.md)."
