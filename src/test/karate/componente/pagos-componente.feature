@@ -11,7 +11,7 @@ Feature: pagos-api · pruebas de componente (reglas de negocio)
     Given path 'pagos', 'pag-001'
     When method get
     Then status 200
-    And match response contains { id: 'pag-001', moneda: 'CLP', estado: 'APROBADO' }
+    And match response contains { id: 'pag-001', moneda: 'CLP', estado: 'APROBADO', canal: 'WEB' }
 
   Scenario: El listado solo trae pagos en el estado pedido
     Given path 'pagos'
@@ -53,6 +53,20 @@ Feature: pagos-api · pruebas de componente (reglas de negocio)
       | monto cero        | 0     | CLP    | 0011223344 | MONTO_INVALIDO  |
       | moneda no soportada | 100 | EUR    | 0011223344 | MONEDA_INVALIDA |
       | cuenta sin 10 dígitos | 100 | CLP  | 12345      | CUENTA_INVALIDA |
+
+  Scenario: Un pago nuevo conserva el canal por el que se originó
+    Given path 'pagos'
+    And request { monto: 1000, moneda: 'CLP', cuentaOrigen: '0011223344', cuentaDestino: '0099887766', canal: 'APP' }
+    When method post
+    Then status 201
+    And match response.canal == 'APP'
+
+  Scenario: Un canal que no existe se rechaza
+    Given path 'pagos'
+    And request { monto: 1000, moneda: 'CLP', cuentaOrigen: '0011223344', cuentaDestino: '0099887766', canal: 'FAX' }
+    When method post
+    Then status 400
+    And match response.codigo == 'CANAL_INVALIDO'
 
   Scenario: Un pago sobre el saldo disponible se rechaza por fondos insuficientes
     Given path 'pagos'

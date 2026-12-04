@@ -25,7 +25,7 @@ class PagoRepositorioTest {
     }
 
     private static CrearPago solicitud(String monto, String moneda) {
-        return new CrearPago(new BigDecimal(monto), moneda, "0011223344", "0099887766");
+        return new CrearPago(new BigDecimal(monto), moneda, "0011223344", "0099887766", "WEB");
     }
 
     @Test
@@ -66,6 +66,12 @@ class PagoRepositorioTest {
         Pago pago = repositorio.crear(solicitud("25.50", "USD"));
         assertEquals(new BigDecimal("25.50"), pago.monto());
         assertEquals("USD", pago.moneda());
+    }
+
+    @Test
+    @DisplayName("un pago nuevo conserva su canal")
+    void crearConservaCanal() {
+        assertEquals("WEB", repositorio.crear(solicitud("1000", "CLP")).canal());
     }
 
     @Test

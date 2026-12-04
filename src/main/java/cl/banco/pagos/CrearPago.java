@@ -7,5 +7,6 @@ public record CrearPago(
         BigDecimal monto,
         String moneda,
         String cuentaOrigen,
-        String cuentaDestino) {
+        String cuentaDestino,
+        String canal) {
 }

@@ -22,9 +22,9 @@ public class PagoRepositorio {
     private final AtomicInteger secuencia = new AtomicInteger(100);
 
     public PagoRepositorio() {
-        guardar(new Pago("pag-001", new BigDecimal("150000"), "CLP", "APROBADO", "2026-10-01T12:30:00Z"));
-        guardar(new Pago("pag-002", new BigDecimal("25.50"), "USD", "PENDIENTE", "2026-10-02T09:15:00Z"));
-        guardar(new Pago("pag-003", new BigDecimal("8900"), "CLP", "APROBADO", "2026-10-03T17:45:00Z"));
+        guardar(new Pago("pag-001", new BigDecimal("150000"), "CLP", "APROBADO", "2026-10-01T12:30:00Z", "WEB"));
+        guardar(new Pago("pag-002", new BigDecimal("25.50"), "USD", "PENDIENTE", "2026-10-02T09:15:00Z", "APP"));
+        guardar(new Pago("pag-003", new BigDecimal("8900"), "CLP", "APROBADO", "2026-10-03T17:45:00Z", "SUCURSAL"));
     }
 
     public Optional<Pago> buscar(String id) {
@@ -41,7 +41,7 @@ public class PagoRepositorio {
     public Pago crear(CrearPago solicitud) {
         String id = "pag-" + secuencia.getAndIncrement();
         String ahora = ZonedDateTime.now(ZoneOffset.UTC).format(FECHA);
-        Pago nuevo = new Pago(id, solicitud.monto(), solicitud.moneda(), "PENDIENTE", ahora);
+        Pago nuevo = new Pago(id, solicitud.monto(), solicitud.moneda(), "PENDIENTE", ahora, solicitud.canal());
         guardar(nuevo);
         return nuevo;
     }

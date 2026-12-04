@@ -14,7 +14,7 @@ import java.math.BigDecimal;
 import java.util.Set;
 
 /**
- * Implementación del contrato pagos-api 2.0.0 (apis/pagos-api/2.0.0.yaml en el repositorio contratos-api).
+ * Implementación del contrato pagos-api 2.1.0 (apis/pagos-api/2.1.0.yaml en el repositorio contratos-api).
  * Operaciones: listarPagos, crearPago y obtenerPago.
  */
 @Path("/pagos")
@@ -24,6 +24,7 @@ public class PagoResource {
 
     private static final Set<String> MONEDAS = Set.of("CLP", "USD");
     private static final Set<String> ESTADOS = Set.of("PENDIENTE", "APROBADO", "RECHAZADO");
+    private static final Set<String> CANALES = Set.of("WEB", "APP", "SUCURSAL");
     /** Regla de negocio de la demo: ninguna cuenta tiene saldo para pagos sobre este monto. */
     private static final BigDecimal SALDO_DISPONIBLE = new BigDecimal("5000000");
 
@@ -59,6 +60,9 @@ public class PagoResource {
         }
         if (!cuentaValida(solicitud.cuentaOrigen()) || !cuentaValida(solicitud.cuentaDestino())) {
             return error(Response.Status.BAD_REQUEST, "CUENTA_INVALIDA", "Las cuentas de origen y destino deben tener 10 dígitos");
+        }
+        if (solicitud.canal() != null && !CANALES.contains(solicitud.canal())) {
+            return error(Response.Status.BAD_REQUEST, "CANAL_INVALIDO", "El canal debe ser WEB, APP o SUCURSAL");
         }
         if (solicitud.monto().compareTo(SALDO_DISPONIBLE) > 0) {
             // 422 no está en Response.Status: se usa el código numérico

@@ -37,7 +37,7 @@ Feature: pagos-api · verificación del provider (contract testing)
   @operacion=crearPago @respuesta=201
   Scenario: crearPago · 201 · pago creado
     Given path 'pagos'
-    And request { monto: 50000, moneda: 'CLP', cuentaOrigen: '0011223344', cuentaDestino: '0099887766' }
+    And request { monto: 50000, moneda: 'CLP', cuentaOrigen: '0011223344', cuentaDestino: '0099887766', canal: 'APP' }
     When method post
     Then status 201
     And match response == esquemas.Pago
