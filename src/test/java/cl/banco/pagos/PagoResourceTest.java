@@ -8,7 +8,10 @@ import io.quarkus.test.junit.QuarkusTest;
 import io.restassured.http.ContentType;
 import org.junit.jupiter.api.Test;
 
-/** Pruebas unitarias de la API. La verificación contra el contrato la hace Karate en el pipeline. */
+/**
+ * Pruebas de la capa REST con Quarkus levantado en memoria (@QuarkusTest). Corren junto a las unitarias en el
+ * gate "1 · pruebas unitarias". La verificación contra el contrato la hace Karate en la etapa 2.
+ */
 @QuarkusTest
 class PagoResourceTest {
 

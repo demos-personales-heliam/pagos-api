@@ -18,6 +18,12 @@
 # La verificación del provider ES contract testing: Karate valida cada respuesta contra los esquemas generados
 # del OpenAPI de la versión que declara el build. La prueba de componente valida reglas de negocio. Corren
 # separadas para que se vea cuál de las dos detecta qué.
+#
+# Dónde está cada prueba en el repositorio:
+#   src/test/java                      unitarias (JUnit)                 → 1 · pruebas unitarias
+#   src/test/karate/componente         componente (Karate)               → 2 · pruebas de componente
+#   src/test/karate/contrato           verificación del provider (Karate) → 2 · verificación del provider
+#   src/test/karate/karate-config.js   configuración común de Karate
 # ===========================================================================
 name: Pipeline de calidad
 
@@ -70,8 +76,15 @@ jobs:
           distribution: temurin
           java-version: 21
           cache: maven
-      - name: JUnit · QuarkusTest
+      # src/test/java: pruebas de una clase sola (PagoRepositorioTest) y de la capa REST (PagoResourceTest)
+      - name: JUnit · mvn test
         run: mvn -B -ntp test
+      # Tabla con cada prueba, su resultado y su duración en el Summary de la ejecución
+      - name: Resultado de las pruebas unitarias
+        if: always()
+        run: |
+          [ -d .contratos ] || git clone -q --depth 1 "https://github.com/${{ github.repository_owner }}/contratos-api" .contratos
+          node .contratos/.ci/scripts/reporte-junit.js --dir target/surefire-reports --titulo "Pruebas unitarias" || true
       - name: Reporte de las unitarias
         if: always()
         uses: actions/upload-artifact@v4
@@ -137,7 +150,7 @@ jobs:
         id: version
         run: node .contratos/.ci/scripts/version-declarada.js
       # karate-config.js carga los esquemas aunque estos escenarios no los usen
-      - name: Karate · escenarios @componente (reglas de negocio)
+      - name: Karate · src/test/karate/componente (reglas de negocio)
         id: karate
         env:
           VERSION: ${{ steps.version.outputs.version }}
@@ -146,7 +159,7 @@ jobs:
           node .contratos/.ci/scripts/generar-esquemas.js "$CONTRATO" build/esquemas.json
           rm -rf build/componente
           java -DbaseUrl=http://localhost:8080 -DversionContrato="$VERSION" -Desquemas=build/esquemas.json \
-            -jar .herramientas/karate.jar -g karate -t @componente -o build/componente -f cucumber:json karate
+            -jar .herramientas/karate.jar -g src/test/karate -o build/componente -f cucumber:json src/test/karate/componente
       - name: Resultado de Karate
         if: always() && steps.version.outcome == 'success'
         run: node .contratos/.ci/scripts/reporte-karate.js --dir build/componente --titulo "Pruebas de componente" || true
@@ -204,14 +217,14 @@ jobs:
           CONTRATO: ${{ steps.version.outputs.contrato }}
         run: node .contratos/.ci/scripts/generar-esquemas.js "$CONTRATO" build/esquemas.json
 
-      - name: Karate · escenarios @operacion/@respuesta contra esos esquemas
+      - name: Karate · src/test/karate/contrato contra esos esquemas
         id: karate
         env:
           VERSION: ${{ steps.version.outputs.version }}
         run: |
           rm -rf build/verificacion
           java -DbaseUrl=http://localhost:8080 -DversionContrato="$VERSION" -Desquemas=build/esquemas.json \
-            -jar .herramientas/karate.jar -g karate -t ~@componente -o build/verificacion -f cucumber:json karate
+            -jar .herramientas/karate.jar -g src/test/karate -o build/verificacion -f cucumber:json src/test/karate/contrato
 
       - name: Resultado de Karate
         if: always() && steps.esquemas.outcome == 'success'
