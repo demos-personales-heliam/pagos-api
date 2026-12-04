@@ -27,7 +27,7 @@ import java.util.Set;
 //
 // Quién NO lo ve: las unitarias (prueban el repositorio, no lo que sale por la API) y las de componente (revisan
 // reglas de negocio: estados, códigos de error, saldo; y todas se siguen cumpliendo). La API "funciona", pero ya
-// no cumple el contrato: cualquier consumer que lea monto como número se rompe.
+// no cumple el contrato: cualquier consumer que lea monto como número se rompe..
 //
 // De quién es la falla: del provider. Si se quiere monto como texto, eso es un contrato 3.0.0 (rompe) y pasa por
 // el chequeo del contrato y por Gobierno; no puede entrar como un cambio interno. Busca "❌" para ver el error.
