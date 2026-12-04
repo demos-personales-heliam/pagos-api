@@ -15,7 +15,7 @@ import java.util.Set;
 
 /**
  * Implementación del contrato pagos-api 2.1.0 (apis/pagos-api/2.1.0.yaml en el repositorio contratos-api).
- * Operaciones: listarPagos, crearPago y obtenerPago.
+ * Operaciones: listarPagos, crearPago y obtenerPago..
  */
 @Path("/pagos")
 @Produces(MediaType.APPLICATION_JSON)
