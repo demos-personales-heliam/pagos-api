@@ -15,6 +15,27 @@ import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Set;
 
+// ================================================================================================================
+// RAMA defecto/monto-texto · DEFECTO INTRODUCIDO A PROPÓSITO PARA LA DEMO
+//
+// Qué pasó: un cambio "menor" en salida() envía el monto como TEXTO ("150000") en vez de NÚMERO (150000), con la
+// idea de "no perder decimales". El contrato 2.0.0 NO cambió: sigue diciendo que monto es type: number.
+//
+// Quién lo detecta: la VERIFICACIÓN DEL PROVIDER (src/test/karate/contrato). Karate compara cada respuesta con la
+// plantilla generada desde el contrato aprobado (esquemas.Pago → monto: #number) y falla con
+// "$.monto · not a number" en las 3 operaciones que devuelven un Pago: obtenerPago, listarPagos y crearPago.
+//
+// Quién NO lo ve: las unitarias (prueban el repositorio, no lo que sale por la API) y las de componente (revisan
+// reglas de negocio: estados, códigos de error, saldo; y todas se siguen cumpliendo). La API "funciona", pero ya
+// no cumple el contrato: cualquier consumer que lea monto como número se rompe.
+//
+// De quién es la falla: del provider. Si se quiere monto como texto, eso es un contrato 3.0.0 (rompe) y pasa por
+// el chequeo del contrato y por Gobierno; no puede entrar como un cambio interno. Busca "❌" para ver el error.
+//
+// Nota: si el diff del PR muestra el cambio del 422 (Response.status(422)), ese NO es parte del defecto: es un
+// arreglo técnico que también está en main.
+// ================================================================================================================
+
 /**
  * Implementación del contrato pagos-api 2.0.0 (apis/pagos-api/2.0.0.yaml en el repositorio contratos-api).
  * Operaciones: listarPagos, crearPago y obtenerPago.
@@ -74,6 +95,12 @@ public class PagoResource {
     private Object salida(Pago pago) {
         Map<String, Object> json = new LinkedHashMap<>();
         json.put("id", pago.id());
+        // ❌ ERROR (adrede): toPlainString() convierte el monto en texto. La API pasa de responder
+        //        "monto": 150000      (número, como dice el contrato)
+        //    a responder
+        //        "monto": "150000"    (texto)
+        //    En main esta función solo hace "return pago;" y el monto sale como número.
+        //    Las tres operaciones (obtener, listar y crear) pasan por aquí: por eso fallan 3 escenarios del contrato.
         json.put("monto", pago.monto().toPlainString());
         json.put("moneda", pago.moneda());
         json.put("estado", pago.estado());
