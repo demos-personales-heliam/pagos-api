@@ -16,7 +16,7 @@ import java.util.Map;
 import java.util.Set;
 
 // ================================================================================================================
-// RAMA defecto/monto-texto · DEFECTO INTRODUCIDO A PROPÓSITO PARA LA DEMO
+// RAMA defecto/monto-texto · DEFECTO INTRODUCIDO A PROPÓSITO PARA LA DEMO.
 //
 // Qué pasó: un cambio "menor" en salida() envía el monto como TEXTO ("150000") en vez de NÚMERO (150000), con la
 // idea de "no perder decimales". El contrato 2.0.0 NO cambió: sigue diciendo que monto es type: number.
